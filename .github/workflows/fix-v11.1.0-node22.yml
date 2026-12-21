@@ -1,0 +1,203 @@
+name: Fix v11.1.0 with Node.js 22
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_images:
+        description: "Docker-Images veröffentlichen"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fix-v11-1-0-node22
+  cancel-in-progress: false
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout v11.1.0
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/v11.1.0
+          persist-credentials: false
+
+      - name: Prepare installer patch
+        run: |
+          cat > debian12/node22-fix.py <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def pin_node(text):
+              text, defaults = re.subn(
+                  r"^([ \t]*NODE_MAJOR=)[0-9]+[ \t]*$",
+                  r"\g<1>22", text, flags=re.MULTILINE,
+              )
+              text, overrides = re.subn(
+                  r"^([ \t]*)NODE_MAJOR=\$NODE_MAJOR_FROM_JSON[ \t]*$",
+                  r"\g<1>NODE_MAJOR=$NODE_MAJOR", text, flags=re.MULTILINE,
+              )
+              if defaults != 1 or overrides != 1:
+                  raise SystemExit("Unexpected Node.js selection code in installer")
+              return text
+
+          installer = Path("install.sh")
+          script = installer.read_text()
+          if re.search(r"^LIB_URL=", script, flags=re.MULTILINE):
+              # Current installers source a separate library. Patch that file too.
+              if not re.search(r"^LIB_NAME=[\"']?installer_library\.sh[\"']?$", script, re.MULTILINE):
+                  raise SystemExit("Unexpected installer library name")
+              library = Path("/tmp/iobroker-node22-library.sh")
+              subprocess.run([
+                  "curl", "-fsSL",
+                  "https://raw.githubusercontent.com/ioBroker/ioBroker/master/installer_library.sh",
+                  "-o", str(library),
+              ], check=True)
+              library.write_text(pin_node(library.read_text()))
+              subprocess.run(["bash", "-n", str(library)], check=True)
+              script, count = re.subn(
+                  r"^LIB_URL=.*$",
+                  'LIB_URL="file:///tmp/iobroker-node22-library.sh"',
+                  script, flags=re.MULTILINE,
+              )
+              if count != 1:
+                  raise SystemExit("Unexpected installer library URL")
+          else:
+              # Older installers may contain the selection code inline.
+              script = pin_node(script)
+          installer.write_text(script)
+          subprocess.run(["bash", "-n", str(installer)], check=True)
+          PY
+
+      - name: Apply installer fix and render build files
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import os
+
+          version = "v11.1.0"
+          if Path(".VERSION").read_text().strip() != version:
+              raise SystemExit("Unexpected .VERSION")
+
+          build = datetime.now(timezone.utc).strftime("%Y%m%d.%H%M%S")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"BUILD_NUMBER={build}\n")
+          dockerfile = Path("debian12/Dockerfile")
+          content = dockerfile.read_text()
+
+          # Replace the legacy URL override with a patch of the actual installer code.
+          old_lines = [
+              line for line in content.splitlines(keepends=True)
+              if "&& sed -i" in line and "install.sh" in line
+          ]
+          if len(old_lines) != 2 or "${NODE}" not in content:
+              raise SystemExit("Expected legacy installer lines not found exactly once")
+          first, second = old_lines
+          if "NODE_JS_BREW_URL" not in second or "NODE_MAJOR" not in first:
+              raise SystemExit("Unexpected legacy installer lines")
+          content = content.replace(first, "    && python3 /tmp/node22-fix.py " + chr(92) + "\n")
+          content = content.replace(second, "")
+          marker = "# Set up ioBroker"
+          if content.count(marker) != 1:
+              raise SystemExit("Unexpected Dockerfile layout")
+          content = content.replace(marker, "COPY node22-fix.py /tmp/node22-fix.py\n\n" + marker)
+          content = content.replace("curl -sL https://iobroker.net/install.sh", "curl -fsSL https://iobroker.net/install.sh")
+          values = {
+              "${VERSION}": version,
+              "${BUILD}": build,
+              "${DATI}": build,
+              "${NODE}": "22",
+          }
+          startup = Path("debian12/scripts/iobroker_startup.sh")
+          startup_content = startup.read_text()
+          for key, value in values.items():
+              content = content.replace(key, value)
+              startup_content = startup_content.replace(key, value)
+
+          # Fail the build on either architecture if the installer chose another Node version.
+          content += """\nRUN node -e 'if (process.versions.node.split(".")[0] !== "22") process.exit(1); console.log(process.version)'\n"""
+          dockerfile.write_text(content)
+          startup.write_text(startup_content)
+          PY
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4.4.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Build verified multi-platform image
+        run: |
+          docker buildx build \
+            --platform linux/amd64,linux/arm64/v8 \
+            --provenance=false \
+            --file debian12/Dockerfile \
+            --output "type=oci,dest=$RUNNER_TEMP/iobroker-node22.tar" \
+            ./debian12
+
+      - name: Install Skopeo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+
+      - name: Verify exported platforms
+        run: |
+          set -euo pipefail
+          skopeo inspect --raw "oci-archive:$RUNNER_TEMP/iobroker-node22.tar" |
+            python3 -c '
+          import json, sys
+          index = json.load(sys.stdin)
+          platforms = {
+              (m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture"))
+              for m in index.get("manifests", [])
+          }
+          if not {("linux", "amd64"), ("linux", "arm64")} <= platforms:
+              sys.exit("Export does not contain both required platforms")
+          print("Verified platforms:", sorted(platforms))
+          '
+          archive="oci-archive:$RUNNER_TEMP/iobroker-node22.tar"
+          amd64=$(skopeo --override-arch amd64 inspect --format '{{.Architecture}}' "$archive")
+          arm64=$(skopeo --override-arch arm64 --override-variant v8 inspect --format '{{.Architecture}}' "$archive")
+          [[ "$amd64" == amd64 && "$arm64" == arm64 ]] || { echo "Architecture selection failed"; exit 1; }
+
+      - name: Publish corrected tags
+        if: ${{ inputs.publish_images }}
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
+          DOCKER_PASS: ${{ secrets.DOCKER_PASS }}
+          PACKAGES_USER: ${{ secrets.PACKAGES_USER }}
+          PACKAGES_PASS: ${{ secrets.PACKAGES_PASS }}
+          DOCKER_USER_IOB: ${{ secrets.DOCKER_USER_IOB }}
+          DOCKER_PASS_IOB: ${{ secrets.DOCKER_PASS_IOB }}
+        run: |
+          set -euo pipefail
+          for credential in "$DOCKER_USER" "$DOCKER_PASS" "$PACKAGES_USER" "$PACKAGES_PASS" "$DOCKER_USER_IOB" "$DOCKER_PASS_IOB"; do
+            [[ -n "$credential" ]] || { echo "Missing registry credentials"; exit 1; }
+          done
+          publish() {
+            local image="$1" registry="$2" user="$3" password="$4"
+            local authfile="$RUNNER_TEMP/skopeo-auth.json"
+            local archive="oci-archive:$RUNNER_TEMP/iobroker-node22.tar"
+            local build_tag="v11.1.0-build.$BUILD_NUMBER"
+            [[ -n "$user" && -n "$password" ]] || { echo "Missing registry credentials"; return 1; }
+            printf '%s' "$password" | skopeo login --authfile "$authfile" \
+              --username "$user" --password-stdin "$registry"
+            for tag in v11.1.0 v11 latest-v11 "$build_tag"; do
+              skopeo copy --all --dest-authfile "$authfile" \
+                "$archive" \
+                "docker://$image:$tag"
+            done
+            skopeo --override-arch amd64 copy --dest-authfile "$authfile" \
+              "$archive" "docker://$image:$build_tag-amd64"
+            skopeo --override-arch arm64 --override-variant v8 copy --dest-authfile "$authfile" \
+              "$archive" "docker://$image:$build_tag-arm64v8"
+          }
+          publish buanet/iobroker docker.io "$DOCKER_USER" "$DOCKER_PASS"
+          publish ghcr.io/buanet/iobroker ghcr.io "$PACKAGES_USER" "$PACKAGES_PASS"
+          publish iobroker/iobroker docker.io "$DOCKER_USER_IOB" "$DOCKER_PASS_IOB"
