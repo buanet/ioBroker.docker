@@ -17,9 +17,12 @@ jobs:
       - name: Fetch latest release tag
         id: fetch-release-tag
         run: |
-          LATESTRELEASE="$(curl -sL https://api.github.com/repos/buanet/ioBroker.docker/releases/latest | jq -r '.tag_name')"
-          if [ -z "$LATESTRELEASE" ]; then
-            echo "[LOG] No prerelease found!" >&2
+          if ! RELEASE_JSON="$(timeout 20s curl -fsSL --connect-timeout 3 --max-time 8 --retry 1 --retry-delay 2 https://api.github.com/repos/buanet/ioBroker.docker/releases/latest)"; then
+            echo "::error::Failed to fetch latest release from GitHub API (maximum two attempts, 20 seconds)." >&2
+            exit 1
+          fi
+          if ! LATESTRELEASE="$(jq -er '.tag_name | strings | select(length > 0 and . != "null")' <<< "$RELEASE_JSON")"; then
+            echo "::error::GitHub API response contains no valid latest release tag." >&2
             exit 1
           fi
           echo "RELEASE_TAG=$LATESTRELEASE" >> $GITHUB_ENV
